@@ -92,7 +92,7 @@ except Exception:                                    # pragma: no cover
 APP_TITLE = "WorkBaby 账号及会话管理助手"
 # ★ 版本号规则（2026-10-26 用户约定）：小更新末位 +1 → v3.02、v3.03 …
 #   大改版才跳到 v4.0。exe 文件名同步带这个号，便于区分新旧。
-APP_VER = "v3.16"
+APP_VER = "v3.17"
 
 # ★ v3.16：退出按钮倒计时的「最短可见时长」（秒）。
 #   换电脑后 WorkBuddy 可能被 taskkill 瞬间关掉，退出流程 0.3 秒就结束；
@@ -358,30 +358,48 @@ def _proc_exists(name):
         return None
 
 
+# ★ v5.12.1 起主进程从 WorkBuddy.exe 改名为 WorkBuddy-app.exe，
+#   安装根目录的 WorkBuddy.exe 退化为启动器（约 532KB）。所有进程探测
+#   必须同时认这两个名字，否则会出现“工具以为 WB 没开、实际在跑”：
+#   → 自动存档去拷被锁的 Cookies 报 Permission denied
+#   → 切换时跳过退出、在 WB 运行态回装凭证被内存态覆盖，换号失效。
+WB_PROC_NAMES = ("WorkBuddy.exe", "WorkBuddy-app.exe")
+
+
 def app_running():
-    """WorkBuddy 是否还在跑（有任一进程算在跑）。"""
-    fast = _proc_exists("WorkBuddy.exe")
-    if fast is not None:
-        return fast
-    out = run_hidden(
-        ["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
-        timeout=15, encoding="gbk")
+    """WorkBuddy 是否还在跑（两个进程名任一命中即算在跑）。"""
+    for name in WB_PROC_NAMES:
+        fast = _proc_exists(name)
+        if fast is True:
+            return True
+        if fast is None:      # Toolhelp 不可用 → 整段交给 tasklist 兜底
+            break
+    out = run_hidden(["tasklist", "/NH"], timeout=15, encoding="gbk")
     if out is None:
         return False
-    return "WorkBuddy.exe" in (out.stdout or "")
+    blob = (out.stdout or "").lower()
+    return any(name.lower() in blob for name in WB_PROC_NAMES)
 
 
 def quit_app_gently():
     """温柔退出 WorkBuddy（不带 /F，让应用自己收尾）。"""
-    return run_hidden(["taskkill", "/IM", "WorkBuddy.exe"], timeout=15) is not None
+    ok = False
+    for name in WB_PROC_NAMES:
+        if run_hidden(["taskkill", "/IM", name], timeout=15) is not None:
+            ok = True
+    return ok
 
 
 def crashpad_uid():
     """只走进程探针：WB crashpad 子进程命令行里的 uid（本次启动登的账号）。
-    兼容 \\"uid\\":\\" 与 "uid":" 两种格式；探不到返回空串。"""
+    兼容 \\"uid\\":\\" 与 "uid":" 两种格式；探不到返回空串。
+    ★ v5.12.1 起进程名变成 WorkBuddy-app.exe，且新版命令行不再带 uid；
+      探针保留兼容旧版，新版靠 auth_fingerprint 兜底判定成败。"""
     try:
-        ps = ('Get-CimInstance Win32_Process -Filter "Name=\'WorkBuddy.exe\'" '
-              '| ForEach-Object { $_.CommandLine }')
+        names = ",".join("'%s'" % n for n in WB_PROC_NAMES)
+        ps = ('Get-CimInstance Win32_Process '
+              '| Where-Object { $_.Name -in @(%s) } '
+              '| ForEach-Object { $_.CommandLine }' % names)
         out = run_hidden(["powershell", "-NoProfile", "-NoLogo", "-Command", ps],
                          timeout=25, encoding="utf-8")
         found = re.findall(r'\\*"uid\\*"\s*:\s*\\*"([0-9a-fA-F-]{36})', out.stdout or "")
@@ -1023,7 +1041,7 @@ def _scan_startmenu_lnk():
         '    Get-ChildItem $d -Recurse -Filter *.lnk -ErrorAction SilentlyContinue'
         '      | ForEach-Object {'
         '      try { $t = $sh.CreateShortcut($_.FullName).TargetPath } catch { return }'
-        '      if ($t -and $t -match \'WorkBuddy\\.exe$\') { $t }'
+        '      if ($t -and $t -match \'(WorkBuddy|WorkBuddy-app)\\.exe$\') { $t }'
         '    }'
         '  }'
         '}'
@@ -1034,7 +1052,7 @@ def _scan_startmenu_lnk():
         for line in out.stdout.splitlines():
             line = line.strip().strip('"')
             if line and os.path.exists(line):
-                return line
+                return _launcher_for(line) or line
     return ""
 
 
@@ -1060,18 +1078,49 @@ def _scan_common_dirs():
         if not r or r in seen:
             continue
         seen.add(r)
-        for cand in (os.path.join(r, "WorkBuddy", "WorkBuddy.exe"),
-                    os.path.join(r, "WorkBuddy.exe")):
+        for cand in (
+                # v5.12.1 版本化安装：优先启动器，其次版本目录里的主程序
+                os.path.join(r, "WorkBuddy", "WorkBuddy.exe"),
+                os.path.join(r, "WorkBuddy", "versions", "WorkBuddy-app.exe"),
+                os.path.join(r, "WorkBuddy.exe")):
             if os.path.exists(cand):
                 return cand
+        # versions 下是版本子目录（5.12.1/），浅扫一层
+        vdir = os.path.join(r, "WorkBuddy", "versions")
+        if os.path.isdir(vdir):
+            try:
+                for sub in sorted(os.listdir(vdir), reverse=True):
+                    cand = os.path.join(vdir, sub, "WorkBuddy-app.exe")
+                    if os.path.isfile(cand):
+                        return _launcher_for(cand) or cand
+            except Exception:
+                pass
     return ""
 
 
 _WB_EXE_CACHE = None
 
 
+def _launcher_for(exe_path):
+    """v5.12.1 版本化安装：从 versions\\<ver>\\WorkBuddy-app.exe 反推安装根目录
+    的启动器 WorkBuddy.exe（它是官方入口，含升级/激活初始化）。找不到返回 ""。"""
+    try:
+        p = os.path.normpath(exe_path)
+        parts = p.split(os.sep)
+        if os.path.basename(p).lower() != "workbuddy-app.exe" or "versions" not in parts:
+            return ""
+        i = len(parts) - 1 - parts[::-1].index("versions")
+        cand = os.path.join(os.sep.join(parts[:i]), "WorkBuddy.exe")
+        return cand if os.path.exists(cand) else ""
+    except Exception:
+        return ""
+
+
 def find_wb_exe():
-    """定位 WorkBuddy.exe（跨机器 / 非标准安装也能找到）。
+    """定位 WorkBuddy 启动器（跨机器 / 非标准安装 / v5.12.1 版本化安装都能找到）。
+
+    v5.12.1 起：安装根目录的 WorkBuddy.exe 是启动器，真正的主进程在
+    versions\\<版本>\\WorkBuddy-app.exe；找到了主程序会反推启动器优先返回。
 
     探测顺序：① 手动指定 ② 运行中进程 ③ 注册表 App Paths
     ④ 卸载注册表 ⑤ 开始菜单快捷方式 ⑥ 常见目录浅扫。命中即返回，全失败返回 ""。
@@ -1084,30 +1133,33 @@ def find_wb_exe():
     if ov:
         _WB_EXE_CACHE = ov
         return ov
-    # ② 运行中进程
-    try:
-        ps = ('Get-CimInstance Win32_Process -Filter "Name=\'WorkBuddy.exe\'" '
-              '| Select-Object -First 1 -ExpandProperty ExecutablePath')
-        out = run_hidden(["powershell", "-NoProfile", "-NoLogo", "-Command", ps],
-                         timeout=25, encoding="utf-8")
-        first = (out.stdout or "").strip().splitlines() if out else []
-        if first and os.path.exists(first[0].strip()):
-            _WB_EXE_CACHE = first[0].strip()
-            return _WB_EXE_CACHE
-    except Exception:
-        pass
-    # ③ 注册表 App Paths
+    # ② 运行中进程（v5.12.1 主进程是 WorkBuddy-app.exe）
+    for name in WB_PROC_NAMES:
+        try:
+            ps = ('Get-CimInstance Win32_Process -Filter "Name=\'%s\'" '
+                  '| Select-Object -First 1 -ExpandProperty ExecutablePath' % name)
+            out = run_hidden(["powershell", "-NoProfile", "-NoLogo", "-Command", ps],
+                             timeout=25, encoding="utf-8")
+            first = (out.stdout or "").strip().splitlines() if out else []
+            if first and os.path.exists(first[0].strip()):
+                p = first[0].strip()
+                _WB_EXE_CACHE = _launcher_for(p) or p
+                return _WB_EXE_CACHE
+        except Exception:
+            pass
+    # ③ 注册表 App Paths（两个名字都查）
     try:
         import winreg
-        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-            try:
-                with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\App Paths\WorkBuddy.exe") as k:
-                    p, _ = winreg.QueryValueEx(k, None)
-                    if p and os.path.exists(p):
-                        _WB_EXE_CACHE = p
-                        return p
-            except Exception:
-                pass
+        for name in WB_PROC_NAMES:
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\App Paths\%s" % name) as k:
+                        p, _ = winreg.QueryValueEx(k, None)
+                        if p and os.path.exists(p):
+                            _WB_EXE_CACHE = _launcher_for(p) or p
+                            return _WB_EXE_CACHE
+                except Exception:
+                    pass
     except Exception:
         pass
     # ④ 卸载注册表
@@ -1724,21 +1776,26 @@ def quit_and_wait(timeout=45):
 def force_quit_wb(log=None):
     """强制退出 WorkBuddy（taskkill /F）。不到万不得已不要用：
     可能丢未落盘的库改动。调用前应已备份数据库。"""
-    try:
-        out = run_hidden(["taskkill", "/F", "/IM", "WorkBuddy.exe"],
-                         timeout=20, encoding="gbk")
-        if out is None:
+    ok, msgs = False, []
+    for name in WB_PROC_NAMES:
+        try:
+            out = run_hidden(["taskkill", "/F", "/IM", name],
+                             timeout=20, encoding="gbk")
+            if out is None:
+                if log:
+                    log("强制退出失败：taskkill 没能启动（%s）" % name)
+                continue
+            if out.returncode == 0:
+                ok = True
+            m = (out.stdout or out.stderr or "").strip()
+            if m:
+                msgs.append(m)
+        except Exception as ex:
             if log:
-                log("强制退出失败：taskkill 没能启动")
-            return False
-        ok = out.returncode == 0
-        if log:
-            log("已强制退出 WorkBuddy（%s）" % (out.stdout or out.stderr or "").strip()[:80])
-        return ok
-    except Exception as ex:
-        if log:
-            log("强制退出失败：%s" % ex)
-        return False
+                log("强制退出失败：%s" % ex)
+    if log:
+        log("已强制退出 WorkBuddy（%s）" % ("；".join(msgs)[:80] or "无匹配进程"))
+    return ok
 
 
 # ---------------------------------------------------------------- 主界面
