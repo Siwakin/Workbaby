@@ -92,7 +92,7 @@ except Exception:                                    # pragma: no cover
 APP_TITLE = "WorkBaby 账号及会话管理助手"
 # ★ 版本号规则（2026-10-26 用户约定）：小更新末位 +1 → v3.02、v3.03 …
 #   大改版才跳到 v4.0。exe 文件名同步带这个号，便于区分新旧。
-APP_VER = "v3.17"
+APP_VER = "v3.20"
 
 # ★ v3.16：退出按钮倒计时的「最短可见时长」（秒）。
 #   换电脑后 WorkBuddy 可能被 taskkill 瞬间关掉，退出流程 0.3 秒就结束；
@@ -205,8 +205,13 @@ SNAP_SUB_SS = "chromium_session_storage"
 ACCOUNT_SNAPSHOT_PATH = os.path.join(WB_DIR, "storage", "skeleton", "account-snapshot.json")
 
 # ★★★ 产品级凭证目录（决定登录态本体）。多候选，取第一个真实存在的。
+# ★ v3.18：WorkBuddy 5.13.1 起把活跃凭证迁到 ~/.workbuddy/auth（安装时写
+#   .migrated 标记 result=copied，客户端此后实时读写这里；旧 LOCALAPPDATA 路径停更）。
+#   新路径必须排第一，否则回装写进旧目录、客户端却读新目录 → 换号失效。
+#   旧候选保留以兼容未迁移的机器 / 旧版本 WorkBuddy。
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.expandvars(r"%LOCALAPPDATA%")
 AUTH_DIR_CANDIDATES = [
+    os.path.join(WB_DIR, "auth"),   # ★ 5.13.1+ 新路径 ~/.workbuddy/auth（优先）
     os.path.join(LOCALAPPDATA, "CodeBuddyExtension", "Data", "Public", "auth"),
     os.path.join(LOCALAPPDATA, "WorkBuddyExtension", "Data", "Public", "auth"),
     os.path.join(os.path.expanduser("~"), "AppData", "Local",
@@ -1738,6 +1743,56 @@ def restore_login_snapshot(uid, nick, log):
     log("已回装 %s 的登录态（凭证 + 指针 + Cookie/存储，原登录态已备份到 %s）"
         % (nick or short_uid(uid), bak))
     return bak
+
+
+def sync_auth_to_all_dirs(log=None):
+    """v3.18：把主凭证目录的登录态同步到所有其它存在的候选目录。
+
+    背景：WorkBuddy 5.13.1 把活跃凭证迁到 ~/.workbuddy/auth，但旧版本 /
+    某些启动路径仍可能读 %LOCALAPPDATA%\\CodeBuddyExtension\\...\\auth。
+    回装只写主目录（候选首位），若客户端恰好读旧目录就会登回旧账号。
+    这里把主目录的登录态文件整份覆盖到其它候选目录，保证“读哪个都是目标账号”。
+    不改动任何锁定函数；失败只记日志、不影响主流程。
+    """
+    try:
+        primary = find_auth_dir()
+        if not primary:
+            return 0
+        names = _auth_names(primary)
+        if not names:
+            return 0
+        # 护栏：主目录必须有有效 uid 的凭证才同步，避免空目录/残留覆盖掉正确的旧凭证
+        ident = read_auth_identity(os.path.join(primary, "workbuddy-desktop.info")) \
+            if os.path.isfile(os.path.join(primary, "workbuddy-desktop.info")) else read_auth_identity()
+        if not UID_RE.match(ident.get("uid") or "") or not ident.get("hasToken"):
+            if log:
+                log("主凭证目录无有效登录凭证，跳过多路径同步")
+            return 0
+        synced = 0
+        for d in AUTH_DIR_CANDIDATES[1:]:
+            if not d or not os.path.isdir(d) or os.path.abspath(d) == os.path.abspath(primary):
+                continue
+            try:
+                os.makedirs(d, exist_ok=True)
+                # 清掉目标目录里的旧登录态文件，再整份拷入主目录版本
+                for n in _auth_names(d):
+                    try:
+                        os.remove(os.path.join(d, n))
+                    except Exception:
+                        pass
+                for n in names:
+                    src = os.path.join(primary, n)
+                    if os.path.isfile(src):
+                        shutil.copy2(src, os.path.join(d, n))
+                synced += 1
+            except Exception as ex:
+                if log:
+                    log("同步凭证到 %s 失败：%s" % (d, ex))
+        if log and synced:
+            log("已把登录态同步到 %d 个备用凭证目录（兼容旧路径）" % synced)
+        return synced
+    except Exception:
+        return 0
 
 
 def launch_workbuddy(log):
@@ -4104,12 +4159,17 @@ class App(object):
 
     def _do_launch_as(self, target, nick):
         restore_login_snapshot(target, nick, self.log)
+        # v3.18：5.13.1 起活跃凭证在 ~/.workbuddy/auth，旧路径仍可能存在；
+        # 同步到所有候选目录，确保客户端无论读哪个路径都是目标账号。
+        sync_auth_to_all_dirs(self.log)
         launch_workbuddy(self.log)
-        self.log("等待 WorkBuddy 启动并确认账号……（最多 60 秒）")
+        self.log("等待 WorkBuddy 启动并确认账号……")
         ok, why = False, ""
         deadline = time.time() + 60
+        proc_seen = False       # 进程是否已起来（Toolhelp 快照，毫秒级、不开子进程）
+        stable = 0              # 凭证连续稳定在目标账号的采样次数
         while time.time() < deadline:
-            time.sleep(2.0)
+            time.sleep(1.5)
             fp = auth_fingerprint()
             # 失败信号一：客户端写了登出标记（凭证被判无效）
             if fp["loggedOut"]:
@@ -4119,21 +4179,30 @@ class App(object):
             if UID_RE.match(fp["uid"]) and fp["uid"] != target:
                 why = "客户端把账号改成了 %s" % short_uid(fp["uid"])
                 break
-            # 成功信号：进程探针报告本次启动登的就是目标账号
-            got = crashpad_uid()
-            if got:
-                ok = (got == target)
-                if not ok:
-                    why = "进程报告的账号是 %s" % short_uid(got)
-                break
-        if not ok and not why:
-            # 进程探针一直没返回：只要凭证没被改坏，就按成功处理
-            fp = auth_fingerprint()
-            if fp["uid"] == target and not fp["loggedOut"]:
-                ok = True
-                self.log("进程探针超时未返回，凭证仍为目标账号 → 按成功处理")
+            # ★ v3.19：不再每轮跑 crashpad_uid()。5.13.1 的进程命令行不再带 uid，
+            #   那个 PowerShell 探针永远返回空，导致循环空转满 60 秒、界面像卡死
+            #   （实测用户切换等了 62 秒才弹成功）。改用毫秒级进程探测 +
+            #   凭证指纹稳定性判定：进程起来且凭证连续 3 次是目标账号即判成功。
+            if not proc_seen:
+                if app_running():
+                    proc_seen = True
+                    self.log("WorkBuddy 已启动，正在确认登录账号……")
+                continue
+            if UID_RE.match(fp["uid"]) and fp["uid"] == target:
+                stable += 1
+                if stable >= 3:               # 连续 3 次（约 4.5 秒）稳定即可
+                    ok = True
+                    break
             else:
-                why = "超时未探到进程账号"
+                stable = 0
+        if not ok and not why:
+            # 兜底：只要进程在跑、凭证是目标账号且无登出标记，就按成功处理
+            fp = auth_fingerprint()
+            if app_running() and fp["uid"] == target and not fp["loggedOut"]:
+                ok = True
+                self.log("等待期内凭证始终为目标账号 → 按成功处理")
+            else:
+                why = "未能确认账号（进程未启动或凭证异常）"
         if ok:
             self.log("已以 %s 登录启动" % (nick or short_uid(target)))
             self.root.after(0, lambda: self._dark_info(
@@ -4219,9 +4288,19 @@ class App(object):
         win = tk.Toplevel(self.root)
         win.title("使用说明 %s" % APP_VER)
         win.geometry("820x680")
+        # v3.20：ScrolledText 是原生控件，不吃全局 ttk 深色主题。
+        # 原配置 bg=#ffffff + fg=C_TXT(近白) → 浅底浅字几乎看不清，改深底浅字。
+        win.configure(bg=C_PAGE)
         txt = ScrolledText(win, wrap=tk.WORD, font=(FONT_UI, 10),
-                           bg="#ffffff", fg=C_TXT, relief="flat", padx=10, pady=10,
-                           highlightthickness=0, bd=0)
+                           bg=C_INPUT, fg=C_TXT, relief="flat", padx=12, pady=10,
+                           highlightthickness=0, bd=0,
+                           insertbackground=C_ACC_TXT,
+                           selectbackground="#1c4f6e", selectforeground="#ffffff")
+        try:
+            txt.vbar.configure(bg="#14263a", troughcolor="#080f18",
+                               activebackground="#1c4f6e")
+        except Exception:
+            pass
         txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         # 优先读同目录的《使用说明.txt》——改了 txt 不用重新打包 exe 也能看到新版
         text = HELP_TEXT
